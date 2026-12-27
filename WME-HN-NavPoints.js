@@ -2,7 +2,7 @@
 // @name            WME HN NavPoints
 // @namespace       https://greasyfork.org/users/166843
 // @description     Shows navigation points of all house numbers in WME
-// @version         2026.11.23.00
+// @version         2026.12.27.02
 // @author          dBsooner / JS55CT
 // @grant           GM_info
 // @grant           GM_xmlhttpRequest
@@ -34,7 +34,9 @@
   // **************************************************************************************************************
   const SHOW_UPDATE_MESSAGE = true;
   const SCRIPT_VERSION_CHANGES = [
-    'Fixed yellow dots appearing on the map at startup when NavPoints Numbers is off!',
+    'Added RPP (Residential Place Point) NavPoints support with dedicated RPP NavPoints Lines and RPP NavPoints Numbers layers, live venue edit tracking, and customizable keyboard shortcuts.',
+    'Updated both HN and RPP markers to auto-sized rectangular boxes so longer house numbers and labels fit cleanly inside.',
+    'Added cyan RPP NavPoint entry to the sidebar Color Legend (RPPs display while WME\'s native Residential Places layer is enabled).',
   ];
 
   // =====================================================================
@@ -61,10 +63,18 @@
   // Layer names (internal map layer identifiers)
   const LAYER_HN_LINES = 'HNNavPointsLinesLayer';
   const LAYER_HN_MARKERS = 'HNNavPointsMarkersLayer';
+  const LAYER_RPP_LINES = 'RPPNavPointsLinesLayer';
+  const LAYER_RPP_MARKERS = 'RPPNavPointsMarkersLayer';
 
   // Layer checkbox names (displayed in WME sidebar)
   const CHECKBOX_NAME_HN_LINES = 'HN NavPoints Lines';
   const CHECKBOX_NAME_HN_MARKERS = 'HN NavPoints Numbers';
+  const CHECKBOX_NAME_RPP_LINES = 'RPP NavPoints Lines';
+  const CHECKBOX_NAME_RPP_MARKERS = 'RPP NavPoints Numbers';
+
+  // RPP visual styling constants
+  const RPP_COLOR = '#00E5FF';
+  const RPP_SECONDARY_COLOR = '#00B0FF';
 
   // =====================================================================
   // LOGGING UTILITIES
@@ -174,6 +184,7 @@
   const cachedHNsBySegment = new Map(); // Cache HN data: segmentId -> HN[] (persisted between pan events)
   const modifiedHNIds = new Set(); // Track HN IDs being edited (format: "segmentID/hnNumber")
   const modifiedHNOps = new Map(); // Track operation type for each HN: "moved", "updated", "deleted", "added"
+  const cachedRPPsById = new Map(); // Cache RPP data: venueId -> { venue, houseNumber }
 
   // =====================================================================
   // SETTINGS MANAGEMENT
@@ -186,12 +197,16 @@
       enableTooltip: false, // Simplified: no tooltips with SDK
       hnLines: true,
       hnNumbers: true,
+      rppLines: true,
+      rppNumbers: true,
       markerPointRadius: 14,
       markerFontSize: 11,
       markerFillOpacity: 1.0,
       zIndexPosition: 'above',
       toggleHNNavPointsShortcut: null,
       toggleHNNavPointsNumbersShortcut: null,
+      toggleRPPNavPointsShortcut: null,
+      toggleRPPNavPointsNumbersShortcut: null,
       lastSaved: 0,
       lastVersion: undefined,
     };
@@ -201,6 +216,8 @@
     // Normalize shortcuts
     settings.toggleHNNavPointsShortcut = _normalizeShortcut(settings.toggleHNNavPointsShortcut);
     settings.toggleHNNavPointsNumbersShortcut = _normalizeShortcut(settings.toggleHNNavPointsNumbersShortcut);
+    settings.toggleRPPNavPointsShortcut = _normalizeShortcut(settings.toggleRPPNavPointsShortcut);
+    settings.toggleRPPNavPointsNumbersShortcut = _normalizeShortcut(settings.toggleRPPNavPointsNumbersShortcut);
   }
 
   /** Read user-modified shortcut keys from the SDK into settings (no storage write). */
@@ -211,6 +228,10 @@
         settings.toggleHNNavPointsShortcut = _normalizeShortcut(sc.shortcutKeys);
       } else if (sc.shortcutId === 'ToggleHNNumbersShortcut') {
         settings.toggleHNNavPointsNumbersShortcut = _normalizeShortcut(sc.shortcutKeys);
+      } else if (sc.shortcutId === 'ToggleRPPNavPointsShortcut') {
+        settings.toggleRPPNavPointsShortcut = _normalizeShortcut(sc.shortcutKeys);
+      } else if (sc.shortcutId === 'ToggleRPPNumbersShortcut') {
+        settings.toggleRPPNavPointsNumbersShortcut = _normalizeShortcut(sc.shortcutKeys);
       }
     });
   }
@@ -224,12 +245,16 @@
       disableBelowZoom: settings.disableBelowZoom,
       hnLines: settings.hnLines,
       hnNumbers: settings.hnNumbers,
+      rppLines: settings.rppLines,
+      rppNumbers: settings.rppNumbers,
       markerPointRadius: settings.markerPointRadius,
       markerFontSize: settings.markerFontSize,
       markerFillOpacity: settings.markerFillOpacity,
       zIndexPosition: settings.zIndexPosition,
       toggleHNNavPointsShortcut: settings.toggleHNNavPointsShortcut.raw,
       toggleHNNavPointsNumbersShortcut: settings.toggleHNNavPointsNumbersShortcut.raw,
+      toggleRPPNavPointsShortcut: settings.toggleRPPNavPointsShortcut.raw,
+      toggleRPPNavPointsNumbersShortcut: settings.toggleRPPNavPointsNumbersShortcut.raw,
       lastSaved: settings.lastSaved,
       lastVersion: settings.lastVersion,
     };
@@ -247,7 +272,26 @@
   // LAYER CREATION & MANAGEMENT
   // =====================================================================
 
-  /** Adjust Z-index of HN layers relative to GIS Layers. Always maintains: LINES (bottom) < LINES_colored (middle) < MARKERS (top). */
+  /** Apply Z-index offsets for all HN and RPP layers relative to GIS Layers. Always maintains: lines below markers. */
+  async function applyZIndices(gisZIndex) {
+    if (settings.zIndexPosition === 'above') {
+      await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_LINES, zIndex: gisZIndex + 6 });
+      await sdk.Map.setLayerZIndex({ layerName: `${LAYER_HN_LINES}_colored`, zIndex: gisZIndex + 7 });
+      await sdk.Map.setLayerZIndex({ layerName: LAYER_RPP_LINES, zIndex: gisZIndex + 8 });
+      await sdk.Map.setLayerZIndex({ layerName: `${LAYER_RPP_LINES}_colored`, zIndex: gisZIndex + 9 });
+      await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_MARKERS, zIndex: gisZIndex + 10 });
+      await sdk.Map.setLayerZIndex({ layerName: LAYER_RPP_MARKERS, zIndex: gisZIndex + 11 });
+    } else {
+      await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_LINES, zIndex: gisZIndex - 6 });
+      await sdk.Map.setLayerZIndex({ layerName: `${LAYER_HN_LINES}_colored`, zIndex: gisZIndex - 5 });
+      await sdk.Map.setLayerZIndex({ layerName: LAYER_RPP_LINES, zIndex: gisZIndex - 4 });
+      await sdk.Map.setLayerZIndex({ layerName: `${LAYER_RPP_LINES}_colored`, zIndex: gisZIndex - 3 });
+      await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_MARKERS, zIndex: gisZIndex - 2 });
+      await sdk.Map.setLayerZIndex({ layerName: LAYER_RPP_MARKERS, zIndex: gisZIndex - 1 });
+    }
+  }
+
+  /** Adjust Z-index of HN and RPP layers relative to GIS Layers. Always maintains: lines below markers. */
   async function setZIndex() {
     if (settings.zIndexPosition === 'disabled') {
       logDebug('Z-index adjustment disabled');
@@ -256,17 +300,8 @@
     logDebug(`Adjusting Z-index: NavPoints ${settings.zIndexPosition} GIS Layers...`);
     try {
       const gisZIndex = await sdk.Map.getLayerZIndex({ layerName: 'GIS Layers - Default' });
-      if (settings.zIndexPosition === 'above') {
-        await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_LINES, zIndex: gisZIndex + 6 });
-        await sdk.Map.setLayerZIndex({ layerName: `${LAYER_HN_LINES}_colored`, zIndex: gisZIndex + 7 });
-        await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_MARKERS, zIndex: gisZIndex + 8 });
-      } else {
-        // below: markers closest to GIS (-1), then colored (-2), then lines (-3)
-        await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_LINES, zIndex: gisZIndex - 3 });
-        await sdk.Map.setLayerZIndex({ layerName: `${LAYER_HN_LINES}_colored`, zIndex: gisZIndex - 2 });
-        await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_MARKERS, zIndex: gisZIndex - 1 });
-      }
-      logDebug(`✓ Z-index adjusted: HN layers now ${settings.zIndexPosition} GIS Layers (markers always on top)`);
+      await applyZIndices(gisZIndex);
+      logDebug(`✓ Z-index adjusted: HN & RPP layers now ${settings.zIndexPosition} GIS Layers (markers always on top)`);
     } catch (e) {
       if (!(e instanceof sdk.Errors.InvalidStateError)) {
         throw e;
@@ -275,15 +310,7 @@
       const observer = new MutationObserver(async () => {
         try {
           const gisZIndex = await sdk.Map.getLayerZIndex({ layerName: 'GIS Layers - Default' });
-          if (settings.zIndexPosition === 'above') {
-            await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_LINES, zIndex: gisZIndex + 6 });
-            await sdk.Map.setLayerZIndex({ layerName: `${LAYER_HN_LINES}_colored`, zIndex: gisZIndex + 7 });
-            await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_MARKERS, zIndex: gisZIndex + 8 });
-          } else {
-            await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_LINES, zIndex: gisZIndex - 3 });
-            await sdk.Map.setLayerZIndex({ layerName: `${LAYER_HN_LINES}_colored`, zIndex: gisZIndex - 2 });
-            await sdk.Map.setLayerZIndex({ layerName: LAYER_HN_MARKERS, zIndex: gisZIndex - 1 });
-          }
+          await applyZIndices(gisZIndex);
           logDebug(`✓ Z-index adjusted after GIS Layers loaded: ${settings.zIndexPosition} GIS Layers`);
           observer.disconnect();
         } catch (err) {
@@ -294,6 +321,33 @@
       });
       observer.observe(document.querySelector('#user-tabs'), { subtree: true, childList: true });
     }
+  }
+
+  const _labelMeasureCtx = document.createElement('canvas').getContext('2d');
+
+  /** Compute pixel dimensions { width, height } for a rectangular marker that fits its label text. */
+  function getMarkerDimensions(label) {
+    const text = label ? String(label) : '';
+    const fontSize = settings.markerFontSize;
+    const minWidth = Math.round(settings.markerPointRadius * 2);
+    const height = Math.round(Math.max(settings.markerPointRadius * 1.6, fontSize + 8));
+
+    let textWidth = 0;
+    if (text && _labelMeasureCtx) {
+      _labelMeasureCtx.font = `bold ${fontSize}px Arial, sans-serif`;
+      textWidth = Math.ceil(_labelMeasureCtx.measureText(text).width);
+    } else if (text) {
+      textWidth = Math.ceil(text.length * fontSize * 0.65);
+    }
+
+    const width = Math.max(minWidth, textWidth + 12);
+    return { width, height };
+  }
+
+  /** Build a crisp SVG data URI rectangle matching exact pixel width/height, corner radius, and fill color. */
+  function buildMarkerRectSvgDataUri(width, height, fillColor, rx = 0) {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect x="1" y="1" width="${width - 2}" height="${height - 2}" rx="${rx}" ry="${rx}" fill="${fillColor}" stroke="#000000" stroke-width="2"/></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   }
 
   /** Create and register SDK map layers for HN lines and markers with styleRules and layer switcher. */
@@ -355,18 +409,16 @@
         {
           predicate: (props, zoomLevel) => zoomLevel >= settings.disableBelowZoom && settings.hnNumbers && props.type === 'hnMarker',
           style: {
-            graphicName: 'square',
-            pointRadius: '${getPointRadius}',
-            fillColor: '${fillColor}',
-            fillOpacity: '${getFillOpacity}',
-            strokeColor: '#000000',
-            strokeWidth: 2,
+            externalGraphic: '${getExternalGraphic}',
+            graphicWidth: '${getGraphicWidth}',
+            graphicHeight: '${getGraphicHeight}',
+            graphicOpacity: '${getFillOpacity}',
             label: '${hnNumber}',
             fontColor: '#000000',
             fontSize: '${getFontSize}',
             fontWeight: 'bold',
             fontFamily: 'Arial, sans-serif',
-            labelYOffset: 2,
+            labelYOffset: 1,
             labelOutlineWidth: 0,
           },
         },
@@ -376,15 +428,105 @@
       ],
       styleContext: {
         hnNumber: (context) => context?.feature?.properties?.hnNumber || '',
-        fillColor: (context) => context?.feature?.properties?.fillColor || '#FFFFFF',
-        getPointRadius: () => settings.markerPointRadius,
+        getGraphicWidth: (context) => getMarkerDimensions(context?.feature?.properties?.hnNumber).width,
+        getGraphicHeight: (context) => getMarkerDimensions(context?.feature?.properties?.hnNumber).height,
+        getExternalGraphic: (context) => {
+          const props = context?.feature?.properties;
+          const { width, height } = getMarkerDimensions(props?.hnNumber);
+          return buildMarkerRectSvgDataUri(width, height, props?.fillColor || '#FFFFFF', 0);
+        },
+        getFontSize: () => `${settings.markerFontSize}px`,
+        getFillOpacity: () => settings.markerFillOpacity,
+      },
+    });
+
+    // RPP Lines (black outline + cyan colored stroke)
+    await sdk.Map.addLayer({
+      layerName: LAYER_RPP_LINES,
+      zIndexing: true,
+      styleRules: [
+        {
+          predicate: (props, zoomLevel) => zoomLevel >= settings.disableBelowZoom && settings.rppLines && props.type === 'rppLine',
+          style: {
+            stroke: true,
+            fill: false,
+            strokeColor: '#000000',
+            strokeWidth: 4,
+            strokeOpacity: 0.5,
+            strokeDashstyle: 'dash',
+          },
+        },
+        {
+          style: { visible: false },
+        },
+      ],
+    });
+
+    await sdk.Map.addLayer({
+      layerName: `${LAYER_RPP_LINES}_colored`,
+      zIndexing: true,
+      styleRules: [
+        {
+          predicate: (props, zoomLevel) => zoomLevel >= settings.disableBelowZoom && settings.rppLines && props.type === 'rppLine',
+          style: {
+            stroke: true,
+            fill: false,
+            strokeColor: '${getStrokeColor}',
+            strokeWidth: 2,
+            strokeOpacity: 1,
+            strokeDashstyle: 'dash',
+          },
+        },
+        {
+          style: { visible: false },
+        },
+      ],
+      styleContext: {
+        getStrokeColor: (context) => context?.feature?.properties?.strokeColor || RPP_COLOR,
+      },
+    });
+
+    // RPP Markers (auto-sized cyan rectangular markers fitting label text, sharing size/font/opacity sliders with HN markers)
+    await sdk.Map.addLayer({
+      layerName: LAYER_RPP_MARKERS,
+      zIndexing: true,
+      styleRules: [
+        {
+          predicate: (props, zoomLevel) => zoomLevel >= settings.disableBelowZoom && settings.rppNumbers && props.type === 'rppMarker',
+          style: {
+            externalGraphic: '${getExternalGraphic}',
+            graphicWidth: '${getGraphicWidth}',
+            graphicHeight: '${getGraphicHeight}',
+            graphicOpacity: '${getFillOpacity}',
+            label: '${rppNumber}',
+            fontColor: '#000000',
+            fontSize: '${getFontSize}',
+            fontWeight: 'bold',
+            fontFamily: 'Arial, sans-serif',
+            labelYOffset: 1,
+            labelOutlineWidth: 0,
+          },
+        },
+        {
+          style: { visible: false },
+        },
+      ],
+      styleContext: {
+        rppNumber: (context) => context?.feature?.properties?.rppNumber || '',
+        getGraphicWidth: (context) => getMarkerDimensions(context?.feature?.properties?.rppNumber).width,
+        getGraphicHeight: (context) => getMarkerDimensions(context?.feature?.properties?.rppNumber).height,
+        getExternalGraphic: (context) => {
+          const props = context?.feature?.properties;
+          const { width, height } = getMarkerDimensions(props?.rppNumber);
+          return buildMarkerRectSvgDataUri(width, height, props?.fillColor || RPP_COLOR, 3);
+        },
         getFontSize: () => `${settings.markerFontSize}px`,
         getFillOpacity: () => settings.markerFillOpacity,
       },
     });
 
     // Register layers in the layer switcher
-    logDebug(`Creating layer checkboxes: hnLines=${settings.hnLines}, hnNumbers=${settings.hnNumbers}`);
+    logDebug(`Creating layer checkboxes: hnLines=${settings.hnLines}, hnNumbers=${settings.hnNumbers}, rppLines=${settings.rppLines}, rppNumbers=${settings.rppNumbers}`);
 
     await sdk.LayerSwitcher.addLayerCheckbox({
       name: CHECKBOX_NAME_HN_LINES,
@@ -394,6 +536,16 @@
     await sdk.LayerSwitcher.addLayerCheckbox({
       name: CHECKBOX_NAME_HN_MARKERS,
       isChecked: settings.hnNumbers,
+    });
+
+    await sdk.LayerSwitcher.addLayerCheckbox({
+      name: CHECKBOX_NAME_RPP_LINES,
+      isChecked: settings.rppLines,
+    });
+
+    await sdk.LayerSwitcher.addLayerCheckbox({
+      name: CHECKBOX_NAME_RPP_MARKERS,
+      isChecked: settings.rppNumbers,
     });
 
     logDebug('✓ Layers created and registered in WME Map layers');
@@ -475,6 +627,67 @@
         color: color,
         fillColor: colorMap[color] || '#FFFFFF',
         type: 'hnMarker',
+      },
+    };
+  }
+
+  /** Extract anchor [lon, lat] coordinates for a residential venue (Point or Polygon centroid fallback). */
+  function getVenueAnchorCoords(venue) {
+    if (!venue?.geometry) return null;
+    if (venue.geometry.type === 'Point') return venue.geometry.coordinates;
+    try {
+      return turf.centroid(venue.geometry)?.geometry?.coordinates || null;
+    } catch (err) {
+      logDebug(`Failed to compute centroid for venue ${venue.id}:`, err);
+      return null;
+    }
+  }
+
+  /** Build GeoJSON line features connecting an RPP to each of its navigation points. */
+  function buildRPPLineFeatures(venue) {
+    const anchorCoords = getVenueAnchorCoords(venue);
+    if (!anchorCoords || !Array.isArray(venue.navigationPoints) || venue.navigationPoints.length === 0) {
+      return [];
+    }
+
+    const lines = [];
+    venue.navigationPoints.forEach((navPoint, idx) => {
+      const navCoords = navPoint?.point?.coordinates;
+      if (!navCoords) return;
+      lines.push({
+        id: `line_rpp_${venue.id}_np${idx}`,
+        type: 'Feature',
+        geometry: {
+          type: 'LineString',
+          coordinates: [anchorCoords, navCoords],
+        },
+        properties: {
+          venueId: venue.id,
+          strokeColor: navPoint.isPrimary ? RPP_COLOR : RPP_SECONDARY_COLOR,
+          type: 'rppLine',
+        },
+      });
+    });
+    return lines;
+  }
+
+  /** Build a GeoJSON point feature for an RPP circle marker with its house number label. */
+  function buildRPPMarkerFeature(venue, houseNumber) {
+    const anchorCoords = getVenueAnchorCoords(venue);
+    if (!anchorCoords) return null;
+
+    return {
+      id: `marker_rpp_${venue.id}`,
+      type: 'Feature',
+      geometry: {
+        type: 'Point',
+        coordinates: anchorCoords,
+      },
+      properties: {
+        venueId: venue.id,
+        rppNumber: houseNumber || '',
+        fillColor: RPP_COLOR,
+        type: 'rppMarker',
       },
     };
   }
@@ -801,6 +1014,166 @@
   }
 
   // =====================================================================
+  // RPP (RESIDENTIAL PLACE POINT) PROCESSING & CACHING
+  // =====================================================================
+
+  /** Remove all RPP features from all RPP layers. */
+  async function clearAllRPPs() {
+    logDebug('Clearing all RPP features');
+    await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_RPP_LINES });
+    await sdk.Map.removeAllFeaturesFromLayer({ layerName: `${LAYER_RPP_LINES}_colored` });
+    await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_RPP_MARKERS });
+  }
+
+  /** Clear cached RPP data and remove all RPP features from layers. */
+  async function clearRPPCache() {
+    cachedRPPsById.clear();
+    await clearAllRPPs();
+    logDebug('RPP cache cleared');
+  }
+
+  /** Build a lightweight fingerprint of an RPP's geometry and navigation points to detect changes. */
+  function getRPPFingerprint(venue) {
+    const geom = venue?.geometry?.coordinates;
+    const nps = Array.isArray(venue?.navigationPoints)
+      ? venue.navigationPoints.map((np) => `${np?.point?.coordinates?.join(',') ?? ''}:${np?.isPrimary ? 1 : 0}`).join('|')
+      : '';
+    return `${JSON.stringify(geom)}#${nps}#${venue?.name ?? ''}`;
+  }
+
+  /** Safely resolve house number label for an RPP venue. */
+  async function getRPPHouseNumber(venue) {
+    try {
+      const address = await sdk.DataModel.Venues.getAddress({ venueId: venue.id });
+      if (address?.houseNumber) return String(address.houseNumber);
+    } catch (err) {
+      logDebug(`getRPPHouseNumber: unable to read address for venue ${venue.id}:`, err);
+    }
+    return venue?.name ? String(venue.name) : '';
+  }
+
+  let rppRebuildQueue = Promise.resolve();
+
+  /** Body of rebuildRPPLayersFromCache. Call only through rebuildRPPLayersFromCache so rebuilds stay serialized. */
+  async function doRebuildRPPLayersFromCache() {
+    const lineFeatures = [];
+    const markerFeatures = [];
+
+    for (const { venue, houseNumber } of cachedRPPsById.values()) {
+      try {
+        const lines = buildRPPLineFeatures(venue);
+        if (lines.length > 0) lineFeatures.push(...lines);
+
+        const marker = buildRPPMarkerFeature(venue, houseNumber);
+        if (marker) markerFeatures.push(marker);
+      } catch (err) {
+        logError(`Error rebuilding features for RPP ${venue?.id}:`, err);
+      }
+    }
+
+    await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_RPP_LINES });
+    await sdk.Map.removeAllFeaturesFromLayer({ layerName: `${LAYER_RPP_LINES}_colored` });
+    await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER_RPP_MARKERS });
+
+    if (lineFeatures.length > 0) {
+      await sdk.Map.addFeaturesToLayer({ features: lineFeatures, layerName: LAYER_RPP_LINES });
+      await sdk.Map.addFeaturesToLayer({ features: lineFeatures, layerName: `${LAYER_RPP_LINES}_colored` });
+    }
+
+    if (markerFeatures.length > 0) {
+      await sdk.Map.addFeaturesToLayer({ features: markerFeatures, layerName: LAYER_RPP_MARKERS });
+    }
+
+    logDebug(`rebuildRPPLayersFromCache: Re-rendered ${lineFeatures.length} RPP lines and ${markerFeatures.length} RPP markers`);
+  }
+
+  /** Clear RPP layers and rebuild all RPP features from cache. Queued; never rejects. */
+  function rebuildRPPLayersFromCache() {
+    rppRebuildQueue = rppRebuildQueue.then(doRebuildRPPLayersFromCache).catch((err) => logError('rebuildRPPLayersFromCache failed:', err));
+    return rppRebuildQueue;
+  }
+
+  /** Scan loaded venues for residential places (RPPs), update cache delta, and rebuild RPP layers if needed. */
+  async function processRPPs() {
+    const zoomLevel = await sdk.Map.getZoomLevel();
+
+    if (zoomLevel < settings.disableBelowZoom) {
+      logDebug(`Below zoom threshold (${settings.disableBelowZoom}), skipping RPP process`);
+      return;
+    }
+
+    if (!settings.rppLines && !settings.rppNumbers) {
+      logDebug('Both rppLines and rppNumbers disabled, skipping RPP process');
+      if (cachedRPPsById.size > 0) await clearRPPCache();
+      return;
+    }
+
+    try {
+      const allVenues = (await sdk.DataModel.Venues.getAll()) || [];
+      const rpps = allVenues.filter((v) => v?.isResidential === true);
+      const currentIds = new Set(rpps.map((v) => v.id));
+
+      let changed = false;
+
+      // Remove RPPs no longer in viewport/model
+      for (const cachedId of [...cachedRPPsById.keys()]) {
+        if (!currentIds.has(cachedId)) {
+          cachedRPPsById.delete(cachedId);
+          changed = true;
+        }
+      }
+
+      // Add new RPPs or update ones whose geometry/navPoints changed
+      for (const venue of rpps) {
+        const fingerprint = getRPPFingerprint(venue);
+        const existing = cachedRPPsById.get(venue.id);
+        if (!existing || existing.fingerprint !== fingerprint) {
+          const houseNumber = await getRPPHouseNumber(venue);
+          cachedRPPsById.set(venue.id, { venue, houseNumber, fingerprint });
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        await rebuildRPPLayersFromCache();
+      }
+      logDebug(`RPP cache summary: ${cachedRPPsById.size} RPPs`);
+    } catch (error) {
+      logError('Error in processRPPs:', error.message || error);
+    }
+  }
+
+  /** Refresh specific venue IDs in the RPP cache after live venue add/change events. */
+  async function refreshRPPsByIds(venueIds) {
+    if (!venueIds || venueIds.length === 0) return;
+
+    const zoomLevel = await sdk.Map.getZoomLevel();
+    if (zoomLevel < settings.disableBelowZoom || (!settings.rppLines && !settings.rppNumbers)) return;
+
+    let changed = false;
+    for (const venueId of venueIds) {
+      try {
+        const venue = await sdk.DataModel.Venues.getById({ venueId });
+        if (venue?.isResidential === true) {
+          const houseNumber = await getRPPHouseNumber(venue);
+          const fingerprint = getRPPFingerprint(venue);
+          cachedRPPsById.set(venue.id, { venue, houseNumber, fingerprint });
+          changed = true;
+        } else if (cachedRPPsById.has(venueId)) {
+          cachedRPPsById.delete(venueId);
+          changed = true;
+        }
+      } catch (err) {
+        logDebug(`refreshRPPsByIds: skipping venue ${venueId}:`, err);
+      }
+    }
+
+    if (changed) {
+      await rebuildRPPLayersFromCache();
+    }
+  }
+
+  // =====================================================================
   // HOUSE NUMBER NUDGE FEATURE
   // =====================================================================
 
@@ -987,40 +1360,116 @@
   // EVENT LISTENERS
   // =====================================================================
 
+  /** Ensure WME's native Places group and Residential Places layer checkboxes are enabled so WME loads RPP venues. */
+  function ensureNativeResidentialLayerEnabled() {
+    const placesGroupCheckbox = document.querySelector('#layer-switcher-group_places');
+    if (placesGroupCheckbox) {
+      const groupChecked =
+        placesGroupCheckbox.checked ||
+        placesGroupCheckbox.hasAttribute('checked') ||
+        placesGroupCheckbox.getAttribute('aria-checked') === 'true';
+      if (!groupChecked) {
+        placesGroupCheckbox.click();
+        log('✓ Activated native Places layer group');
+      }
+    }
+
+    const rppCheckbox = document.querySelector('#layer-switcher-item_residential_places');
+    if (rppCheckbox) {
+      const isChecked =
+        rppCheckbox.checked ||
+        rppCheckbox.hasAttribute('checked') ||
+        rppCheckbox.getAttribute('aria-checked') === 'true';
+      if (!isChecked) {
+        rppCheckbox.click();
+        log('✓ Activated native Residential Places layer');
+      } else {
+        logDebug('Residential Places layer already active');
+      }
+    } else {
+      logDebug('Residential Places layer checkbox not found in DOM');
+    }
+  }
+
   /** Register SDK event listeners for map data, segment saves, zoom changes, and layer toggles. */
   async function setupEventListeners() {
     logDebug('Setting up event listeners');
 
-    // Enable click detection on HN markers layer
+    // Enable click detection on HN and RPP marker layers
     await sdk.Events.trackLayerEvents({ layerName: LAYER_HN_MARKERS });
+    await sdk.Events.trackLayerEvents({ layerName: LAYER_RPP_MARKERS });
 
-    // Handle clicks on HN markers — activate native HN layer for editing
+    // Track live venue changes so RPP lines/markers stay in sync with edits
+    await sdk.Events.trackDataModelEvents({ dataModelName: 'venues' });
+
+    // Handle clicks on HN markers (activate native HN layer) and RPP markers (toggle native Residential layer)
     sdk.Events.on({
       eventName: 'wme-layer-feature-clicked',
       eventHandler: (payload) => {
-        if (payload.layerName !== LAYER_HN_MARKERS) return;
-
-        // Native HN layer checkbox is not exposed via SDK, so click DOM directly
-        const hnCheckbox = document.querySelector('#layer-switcher-item_house_numbers');
-        if (hnCheckbox) {
-          // Only activate if not already checked
-          const isChecked = hnCheckbox.hasAttribute('checked') || hnCheckbox.getAttribute('aria-checked') === 'true';
-          if (!isChecked) {
-            hnCheckbox.click();
-            log('✓ Activated native House numbers layer');
+        if (payload.layerName === LAYER_HN_MARKERS) {
+          // Native HN layer checkbox is not exposed via SDK, so click DOM directly
+          const hnCheckbox = document.querySelector('#layer-switcher-item_house_numbers');
+          if (hnCheckbox) {
+            // Only activate if not already checked
+            const isChecked = hnCheckbox.hasAttribute('checked') || hnCheckbox.getAttribute('aria-checked') === 'true';
+            if (!isChecked) {
+              hnCheckbox.click();
+              log('✓ Activated native House numbers layer');
+            } else {
+              logDebug('House numbers layer already active');
+            }
           } else {
-            logDebug('House numbers layer already active');
+            logDebug('House numbers layer checkbox not found in DOM');
           }
-        } else {
-          logDebug('House numbers layer checkbox not found in DOM');
+          return;
+        }
+
+        if (payload.layerName === LAYER_RPP_MARKERS) {
+          ensureNativeResidentialLayerEnabled();
         }
       },
     });
 
-    // Map data loaded — fires when WME fetches segments from server
+    // Map data loaded — fires when WME fetches segments/venues from server
     sdk.Events.on({
       eventName: 'wme-map-data-loaded',
-      eventHandler: safe(() => processSegmentsWithHNs()),
+      eventHandler: safe(async () => {
+        await processSegmentsWithHNs();
+        await processRPPs();
+      }),
+    });
+
+    // Live venue add/change/remove events for RPPs
+    sdk.Events.on({
+      eventName: 'wme-data-model-objects-added',
+      eventHandler: safe(async ({ dataModelName, objectIds }) => {
+        if (dataModelName === 'venues') {
+          await refreshRPPsByIds(objectIds);
+        }
+      }),
+    });
+
+    sdk.Events.on({
+      eventName: 'wme-data-model-objects-changed',
+      eventHandler: safe(async ({ dataModelName, objectIds }) => {
+        if (dataModelName === 'venues') {
+          await refreshRPPsByIds(objectIds);
+        }
+      }),
+    });
+
+    sdk.Events.on({
+      eventName: 'wme-data-model-objects-removed',
+      eventHandler: safe(async ({ dataModelName, objectIds }) => {
+        if (dataModelName !== 'venues' || !objectIds?.length) return;
+        let removed = false;
+        for (const id of objectIds) {
+          if (cachedRPPsById.delete(id)) removed = true;
+        }
+        if (removed) {
+          await rebuildRPPLayersFromCache();
+        }
+      }),
     });
 
     // Refresh modified HNs when save completes
@@ -1140,17 +1589,24 @@
         logDebug(`Zoom level changed to: ${zoomLevel}`);
 
         if (zoomLevel >= threshold) {
-          // Above threshold: ensure layers visible and process segments
+          // Above threshold: ensure layers visible and process segments/RPPs
           await sdk.Map.setLayerVisibility({ layerName: LAYER_HN_LINES, visibility: settings.hnLines });
           await sdk.Map.setLayerVisibility({ layerName: `${LAYER_HN_LINES}_colored`, visibility: settings.hnLines });
           await sdk.Map.setLayerVisibility({ layerName: LAYER_HN_MARKERS, visibility: settings.hnNumbers });
+          await sdk.Map.setLayerVisibility({ layerName: LAYER_RPP_LINES, visibility: settings.rppLines });
+          await sdk.Map.setLayerVisibility({ layerName: `${LAYER_RPP_LINES}_colored`, visibility: settings.rppLines });
+          await sdk.Map.setLayerVisibility({ layerName: LAYER_RPP_MARKERS, visibility: settings.rppNumbers });
           await processSegmentsWithHNs(); // Smart cache handles viewport delta
+          await processRPPs();
         } else {
           // Below threshold: hide layers but keep cache intact for when user zooms back in
           logDebug(`Below zoom threshold (${threshold}), hiding layers but preserving cache`);
           await sdk.Map.setLayerVisibility({ layerName: LAYER_HN_LINES, visibility: false });
           await sdk.Map.setLayerVisibility({ layerName: `${LAYER_HN_LINES}_colored`, visibility: false });
           await sdk.Map.setLayerVisibility({ layerName: LAYER_HN_MARKERS, visibility: false });
+          await sdk.Map.setLayerVisibility({ layerName: LAYER_RPP_LINES, visibility: false });
+          await sdk.Map.setLayerVisibility({ layerName: `${LAYER_RPP_LINES}_colored`, visibility: false });
+          await sdk.Map.setLayerVisibility({ layerName: LAYER_RPP_MARKERS, visibility: false });
         }
       }),
     });
@@ -1179,6 +1635,33 @@
           await sdk.Map.setLayerVisibility({ layerName: LAYER_HN_MARKERS, visibility: checkboxInfo.checked });
           // Redraw to re-evaluate predicates
           await sdk.Map.redrawLayer({ layerName: LAYER_HN_MARKERS });
+          await saveSettings();
+        }
+        if (checkboxInfo.name === CHECKBOX_NAME_RPP_LINES) {
+          settings.rppLines = checkboxInfo.checked;
+          logDebug(`RPP Lines layer toggled: ${checkboxInfo.checked}`);
+          await sdk.Map.setLayerVisibility({ layerName: LAYER_RPP_LINES, visibility: checkboxInfo.checked });
+          await sdk.Map.setLayerVisibility({ layerName: `${LAYER_RPP_LINES}_colored`, visibility: checkboxInfo.checked });
+          if (checkboxInfo.checked && cachedRPPsById.size === 0) {
+            await processRPPs();
+          } else {
+            await sdk.Map.redrawLayer({ layerName: LAYER_RPP_LINES });
+            await sdk.Map.redrawLayer({ layerName: `${LAYER_RPP_LINES}_colored` });
+          }
+          await saveSettings();
+        }
+        if (checkboxInfo.name === CHECKBOX_NAME_RPP_MARKERS) {
+          settings.rppNumbers = checkboxInfo.checked;
+          logDebug(`RPP Numbers layer toggled: ${checkboxInfo.checked}`);
+          if (checkboxInfo.checked) {
+            ensureNativeResidentialLayerEnabled();
+          }
+          await sdk.Map.setLayerVisibility({ layerName: LAYER_RPP_MARKERS, visibility: checkboxInfo.checked });
+          if (checkboxInfo.checked && cachedRPPsById.size === 0) {
+            await processRPPs();
+          } else {
+            await sdk.Map.redrawLayer({ layerName: LAYER_RPP_MARKERS });
+          }
           await saveSettings();
         }
       }),
@@ -1269,7 +1752,53 @@
     }
   }
 
-  /** Register keyboard shortcuts for toggling HN layers, with conflict detection and key binding restoration. */
+  /** Shortcut callback to toggle RPP lines layer visibility. */
+  async function onToggleRPPLinesShortcut() {
+    try {
+      settings.rppLines = !settings.rppLines;
+
+      await sdk.Map.setLayerVisibility({ layerName: LAYER_RPP_LINES, visibility: settings.rppLines });
+      await sdk.Map.setLayerVisibility({ layerName: `${LAYER_RPP_LINES}_colored`, visibility: settings.rppLines });
+
+      await sdk.LayerSwitcher.setLayerCheckboxChecked({ name: CHECKBOX_NAME_RPP_LINES, isChecked: settings.rppLines });
+
+      if (settings.rppLines && cachedRPPsById.size === 0) {
+        await processRPPs();
+      } else {
+        await sdk.Map.redrawLayer({ layerName: LAYER_RPP_LINES });
+        await sdk.Map.redrawLayer({ layerName: `${LAYER_RPP_LINES}_colored` });
+      }
+      await saveSettings();
+    } catch (err) {
+      logError('Error toggling RPP Lines layer:', err);
+    }
+  }
+
+  /** Shortcut callback to toggle RPP numbers layer visibility. */
+  async function onToggleRPPNumbersShortcut() {
+    try {
+      settings.rppNumbers = !settings.rppNumbers;
+
+      if (settings.rppNumbers) {
+        ensureNativeResidentialLayerEnabled();
+      }
+
+      await sdk.Map.setLayerVisibility({ layerName: LAYER_RPP_MARKERS, visibility: settings.rppNumbers });
+
+      await sdk.LayerSwitcher.setLayerCheckboxChecked({ name: CHECKBOX_NAME_RPP_MARKERS, isChecked: settings.rppNumbers });
+
+      if (settings.rppNumbers && cachedRPPsById.size === 0) {
+        await processRPPs();
+      } else {
+        await sdk.Map.redrawLayer({ layerName: LAYER_RPP_MARKERS });
+      }
+      await saveSettings();
+    } catch (err) {
+      logError('Error toggling RPP Numbers layer:', err);
+    }
+  }
+
+  /** Register keyboard shortcuts for toggling HN and RPP layers, with conflict detection and key binding restoration. */
   async function setupShortcuts() {
     logDebug('Setting up shortcuts');
 
@@ -1287,6 +1816,20 @@
         settingsKey: 'toggleHNNavPointsNumbersShortcut',
         defaultKey: 'S+M',
         cb: onToggleHNNumbersShortcut,
+      },
+      {
+        id: 'ToggleRPPNavPointsShortcut',
+        desc: 'Toggle RPP NavPoints Lines',
+        settingsKey: 'toggleRPPNavPointsShortcut',
+        defaultKey: null,
+        cb: onToggleRPPLinesShortcut,
+      },
+      {
+        id: 'ToggleRPPNumbersShortcut',
+        desc: 'Toggle RPP NavPoints Numbers',
+        settingsKey: 'toggleRPPNavPointsNumbersShortcut',
+        defaultKey: null,
+        cb: onToggleRPPNumbersShortcut,
       },
     ];
 
@@ -1627,14 +2170,16 @@
       { color: '#ff8800', label: 'Forced (touched)' },
       { color: '#ffff00', label: 'Updated (untouched)' },
       { color: '#ffffff', label: 'Updated (touched)', borderColor: '#000000' },
+      { color: RPP_COLOR, label: 'RPP NavPoint', borderColor: '#000000', isRect: true },
     ];
-    legendData.forEach(({ color, label, borderColor }) => {
+    legendData.forEach(({ color, label, borderColor, isRect }) => {
       const item = document.createElement('div');
       item.className = 'hnp-legend-item';
       const swatch = document.createElement('div');
       swatch.className = 'hnp-legend-color';
       swatch.style.backgroundColor = color;
       if (borderColor) swatch.style.borderColor = borderColor;
+      if (isRect) swatch.style.width = '22px';
       const text = document.createElement('span');
       text.textContent = label;
       item.appendChild(swatch);
@@ -1669,6 +2214,7 @@
       settings.markerPointRadius = newRadius;
       radiusValue.textContent = newRadius;
       await sdk.Map.redrawLayer({ layerName: LAYER_HN_MARKERS });
+      await sdk.Map.redrawLayer({ layerName: LAYER_RPP_MARKERS });
       logDebug(`Marker point radius: ${newRadius}`);
     }));
 
@@ -1682,6 +2228,7 @@
       settings.markerFontSize = newSize;
       fontValue.textContent = newSize + 'px';
       await sdk.Map.redrawLayer({ layerName: LAYER_HN_MARKERS });
+      await sdk.Map.redrawLayer({ layerName: LAYER_RPP_MARKERS });
       logDebug(`Marker font size: ${newSize}px`);
     }));
 
@@ -1695,6 +2242,7 @@
       settings.markerFillOpacity = newOpacity;
       opacityValue.textContent = (newOpacity * 100).toFixed(0) + '%';
       await sdk.Map.redrawLayer({ layerName: LAYER_HN_MARKERS });
+      await sdk.Map.redrawLayer({ layerName: LAYER_RPP_MARKERS });
       logDebug(`Marker fill opacity: ${(newOpacity * 100).toFixed(0)}%`);
     }));
 
@@ -1761,6 +2309,9 @@
       await sdk.Map.setLayerVisibility({ layerName: LAYER_HN_LINES, visibility: settings.hnLines });
       await sdk.Map.setLayerVisibility({ layerName: `${LAYER_HN_LINES}_colored`, visibility: settings.hnLines });
       await sdk.Map.setLayerVisibility({ layerName: LAYER_HN_MARKERS, visibility: settings.hnNumbers });
+      await sdk.Map.setLayerVisibility({ layerName: LAYER_RPP_LINES, visibility: settings.rppLines });
+      await sdk.Map.setLayerVisibility({ layerName: `${LAYER_RPP_LINES}_colored`, visibility: settings.rppLines });
+      await sdk.Map.setLayerVisibility({ layerName: LAYER_RPP_MARKERS, visibility: settings.rppNumbers });
 
       // Setup UI (includes marker styling controls)
       await setupUI();
@@ -1776,8 +2327,9 @@
       //Check for Script Updates
       await showScriptInfoAlert();
 
-      // Process initial segments
+      // Process initial segments and RPPs
       await processSegmentsWithHNs(); // Handles zoom check and segment fetching internally
+      await processRPPs();
 
       const elapsed = Math.round(performance.now() - _LOAD_BEGIN_TIME);
       log(`Fully initialized in ${elapsed}ms`);
